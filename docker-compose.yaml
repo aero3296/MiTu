@@ -1,0 +1,48 @@
+services:
+  # Redis 缓存（可选）
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+
+  # 后端 FastAPI
+  backend:
+    build: ./backend
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    env_file:
+      - path: ./backend/.env
+        required: false
+    environment:
+      - ANONYMIZED_TELEMETRY=False
+      - REDIS_ENABLED=true
+      - REDIS_URL=redis://redis:6379/0
+    volumes:
+      - backend_db:/app/db
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # 前端 Vue + Nginx
+  frontend:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:8088:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  redis_data:
+  backend_db:

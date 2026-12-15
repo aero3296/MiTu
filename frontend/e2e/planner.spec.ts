@@ -48,9 +48,11 @@ test('Chinese planner budget, 390px layout, save and history', async ({ page }) 
 test('离线调整和草稿导出不会静默保存', async ({ page }) => {
   await page.goto('/');
   const button = (name: string) => page.getByRole('button', { name, exact: true });
-  const generated = page.waitForResponse(r => r.url().endsWith('/trip/generate'));
   await button('开始规划').click();
-  const { trip_id } = await (await generated).json();
+  const tripIdEl = page.getByTestId('trip-id-value');
+  await expect(tripIdEl).toBeVisible({ timeout: 30_000 });
+  const trip_id = (await tripIdEl.innerText()).trim();
+  expect(trip_id).toMatch(/^trip_[a-f0-9]{32}$/);
   await page.locator('.ios-textarea:visible').fill('请安排火星旅行');
   await button('智能调整').click();
   await expect(page.getByText(/未找到可执行的调整/)).toBeVisible();

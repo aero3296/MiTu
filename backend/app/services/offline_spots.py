@@ -1,7 +1,9 @@
-"""离线景点兜底补充模块。"""
+"""离线景点与餐饮兜底补充模块。"""
 
 from app.rag.vector_db import load_guide_chunks
 from app.services.fallback_candidates import extract_fallback_candidates
+
+_EXCLUDED_SUFFIXES = ("售票厅", "售票处", "停车场", "游客服务中心")
 
 
 def _norm_city(city: str) -> str:
@@ -9,12 +11,23 @@ def _norm_city(city: str) -> str:
     return text[:-1] if len(text) > 2 and text.endswith("市") else text
 
 
-def supplement_spots(destination: str, names: list[str], count: int) -> list[str]:
-    """保留已有去重景点名称，并用同城本地攻略景点补足至目标数量。"""
+def _supplement_category(
+    destination: str,
+    names: list[str],
+    count: int,
+    category_key: str,
+    excluded: tuple[str, ...] = (),
+) -> list[str]:
+    """保留已有去重实体名称，并用同城本地攻略对应类别补足至目标数量。"""
     if count <= 0:
         return []
-    excluded = ("售票厅", "售票处", "停车场", "游客服务中心")
-    result = list(dict.fromkeys(n.strip() for n in names if n.strip() and not n.strip().endswith(excluded)))
+    result = list(
+        dict.fromkeys(
+            n.strip()
+            for n in names
+            if n.strip() and not (excluded and n.strip().endswith(excluded))
+        )
+    )
     target = _norm_city(destination) if isinstance(destination, str) else ""
     if len(result) >= count or not target:
         return result[:count]
@@ -26,11 +39,32 @@ def supplement_spots(destination: str, names: list[str], count: int) -> list[str
     if not docs:
         return result
     seen = set(result)
-    for raw in extract_fallback_candidates(docs).get("spots") or []:
-        spot = raw.strip() if isinstance(raw, str) else ""
-        if spot and not spot.endswith(excluded) and spot not in seen:
-            seen.add(spot)
-            result.append(spot)
+    for raw in extract_fallback_candidates(docs).get(category_key) or []:
+        item = raw.strip() if isinstance(raw, str) else ""
+        if item and not (excluded and item.endswith(excluded)) and item not in seen:
+            seen.add(item)
+            result.append(item)
             if len(result) >= count:
                 break
     return result
+
+
+def supplement_spots(destination: str, names: list[str], count: int) -> list[str]:
+    """保留已有去重景点名称，并用同城本地攻略景点补足至目标数量。"""
+    return _supplement_category(
+        destination=destination,
+        names=names,
+        count=count,
+        category_key="spots",
+        excluded=_EXCLUDED_SUFFIXES,
+    )
+
+
+def supplement_meals(destination: str, names: list[str], count: int) -> list[str]:
+    """保留已有去重餐饮名称，并用同城本地攻略餐饮补足至目标数量。"""
+    return _supplement_category(
+        destination=destination,
+        names=names,
+        count=count,
+        category_key="meals",
+    )

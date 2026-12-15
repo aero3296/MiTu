@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 
 from pydantic import BaseModel, Field
@@ -20,16 +21,37 @@ from app.services.place_candidate_service import (
     PlaceCandidateCategory,
 )
 
+logger = logging.getLogger(__name__)
+
+
+class PlannerSpotDraft(BaseModel):
+    """LLM 返回的额外景点草稿。"""
+
+    name: str = Field(..., description="景点名称")
+    description: str = Field(default="", description="景点推荐理由")
+    start_time: str | None = Field(default=None, description="建议开始时间")
+    end_time: str | None = Field(default=None, description="建议结束时间")
+
+
+class PlannerMealDraft(BaseModel):
+    """LLM 返回的额外餐饮草稿。"""
+
+    name: str = Field(..., description="餐厅名称")
+    meal_type: str = Field(default="晚餐", description="餐别，例如晚餐")
+    notes: str = Field(default="", description="简短用餐说明")
+
 
 class PlannerDayDraft(BaseModel):
-    """LLM 返回的单日最小行程草稿。"""
+    """LLM 返回的单日最小行程草稿（兼容单日多景点与多餐饮扩展）。"""
 
     day_index: int = Field(..., ge=1)
     theme: str = Field(..., description="当天的简短主题")
     spot_name: str = Field(..., description="当天主要景点名称")
     spot_description: str = Field(..., description="推荐该景点的简短理由")
+    extra_spots: list[PlannerSpotDraft] = Field(default_factory=list, description="同日补充景点")
     meal_name: str = Field(..., description="当天的餐饮或餐厅建议")
     meal_notes: str = Field(..., description="简短的用餐说明")
+    extra_meals: list[PlannerMealDraft] = Field(default_factory=list, description="同日补充餐饮")
     daily_note: str = Field(..., description="当天的一条简短规划备注")
 
 
@@ -50,8 +72,10 @@ class DynamicPlannerDayDraft(BaseModel):
     spot_start_time: str = Field(default="10:00", pattern=r"^\d{2}:\d{2}$")
     spot_end_time: str = Field(default="12:00", pattern=r"^\d{2}:\d{2}$")
     spot_reason: str = Field(..., description="选择该景点的简短理由")
+    extra_spot_poi_ids: list[str] = Field(default_factory=list, description="同日补充景点 POI ID")
     meal_poi_id: str = Field(..., description="候选池中的餐饮 POI ID")
     meal_notes: str = Field(..., description="用餐安排说明")
+    extra_meal_poi_ids: list[str] = Field(default_factory=list, description="同日补充餐饮 POI ID")
     daily_note: str = Field(..., description="当天安排说明")
 
 
@@ -244,13 +268,13 @@ def generate_planner_draft(
 要求：
 1. 输出一个整体 summary。
 2. 输出 {day_count} 天的 daily draft。
-3. 每天只给一个主要景点、一个餐饮建议和一条当天备注。
+3. 按用户节奏安排每日景点与餐饮数量：“轻松”每天 1 个主景点与 1 顿餐饮（extra_spots/extra_meals 留空）；“适中”每天可安排 2 个景点与 2 顿餐饮；“紧凑”每天可安排 2~3 个景点与 2 顿餐饮。主景点填 spot_name，其余填入 extra_spots；午餐填 meal_name，晚餐填入 extra_meals。
 4. tips 保持简洁。
 5. day_index 必须从 1 到 {day_count}。
 6. 如果额外备注里有”想看日落””不想早起”这类明确要求，必须在 days 中体现，不要只放到 tips。
 7. 如果安排了看日落，当天的 spot_name 应尽量就是适合看日落的地点，或与 daily_note 中的日落安排保持一致，避免”主景点”和”日落地点”完全割裂。
-8. 每天的安排要符合”轻松”节奏，避免过满、避免太早出发。
-9. meal_name 必须从”可选的真实餐厅名称”列表中选择，不要用泛称。例如用”泸州幺妹私房菜(望花路店)”而不要用”当地私房菜”。
+8. 每天的安排要符合用户选择的节奏（{request.pace or '适中'}），避免相同景点在不同天重复。
+9. meal_name 和 extra_meals 中的餐厅名称必须从”可选的真实餐厅名称”列表中选择，不要用泛称。例如用”泸州幺妹私房菜(望花路店)”而不要用”当地私房菜”。
 10. 住宿安排必须从”可选的真实酒店名称”列表中选择，严禁使用”舒适型住宿””当地酒店””XX 舒适型住宿 1”等泛称。例如用”北京中关村皇冠假日酒店”而不要用”北京 舒适型住宿 1”。
 11. 只返回 JSON 对象，不要返回任何额外说明，不要使用 ```json 代码块。
 
@@ -264,19 +288,23 @@ JSON 结构示例：
       "theme": "当天主题",
       "spot_name": "主要景点",
       "spot_description": "景点推荐理由",
-      "meal_name": "餐饮名称",
+      "extra_spots": [{{"name": "同日顺路景点（轻松模式留空数组）", "description": "推荐理由"}}],
+      "meal_name": "午餐餐厅",
       "meal_notes": "餐饮说明",
+      "extra_meals": [{{"name": "晚餐餐厅（轻松模式留空数组）", "meal_type": "晚餐", "notes": "说明"}}],
       "daily_note": "当天备注"
     }}
   ]
 }}
 """
 
-    print("[trip_planner_agent] 准备调用大模型...")
-    print(f"[trip_planner_agent] model = {LLM_MODEL}")
-    print(f"[trip_planner_agent] base_url = {LLM_BASE_URL or '<DEFAULT>'}")
-    print(f"[trip_planner_agent] timeout = {LLM_TIMEOUT_SECONDS}s")
-    print(f"[trip_planner_agent] max_retries = {LLM_MAX_RETRIES}")
+    logger.info(
+        "准备调用大模型: model=%s base_url=%s timeout=%ss max_retries=%s",
+        LLM_MODEL,
+        LLM_BASE_URL or "<DEFAULT>",
+        LLM_TIMEOUT_SECONDS,
+        LLM_MAX_RETRIES,
+    )
 
     try:
         response = llm.invoke(
@@ -286,11 +314,15 @@ JSON 结构示例：
             ]
         )
     except Exception as exc:
-        print(f"[trip_planner_agent] 大模型调用失败: {type(exc).__name__}: {exc}")
+        logger.warning("大模型调用失败: %s: %s", type(exc).__name__, exc)
         return None, empty_usage
 
     token_usage = _extract_token_usage(response)
-    print(f"[trip_planner_agent] 大模型调用完成。token: prompt={token_usage['prompt_tokens']}, completion={token_usage['completion_tokens']}")
+    logger.info(
+        "大模型调用完成: prompt=%s completion=%s",
+        token_usage["prompt_tokens"],
+        token_usage["completion_tokens"],
+    )
 
     raw_text = getattr(response, "content", "")
     if isinstance(raw_text, list):
@@ -301,22 +333,17 @@ JSON 结构示例：
 
     json_text = _extract_json_object(str(raw_text))
     if json_text is None:
-        print("[trip_planner_agent] 未能从模型返回中提取 JSON。")
-        print(f"[trip_planner_agent] 原始返回预览: {str(raw_text)[:300]}")
+        logger.warning("未能从模型返回中提取 JSON，预览: %s", str(raw_text)[:300])
         return None, token_usage
 
     try:
         result = PlannerDraft.model_validate(json.loads(json_text))
     except Exception as exc:
-        print(f"[trip_planner_agent] JSON 解析失败: {type(exc).__name__}: {exc}")
-        print(f"[trip_planner_agent] 原始返回预览: {str(raw_text)[:300]}")
+        logger.warning("JSON 解析失败: %s: %s，预览: %s", type(exc).__name__, exc, str(raw_text)[:300])
         return None, token_usage
 
     if len(result.days) != day_count:
-        print(
-            "[trip_planner_agent] 结构化结果天数不匹配，"
-            f"expected={day_count}, actual={len(result.days)}"
-        )
+        logger.warning("结构化结果天数不匹配: expected=%s actual=%s", day_count, len(result.days))
         return None, token_usage
 
     return result, token_usage
@@ -377,7 +404,7 @@ def generate_dynamic_planner_draft(
 
 要求：
 1. 返回 {day_count} 天，day_index 必须从 1 连续到 {day_count}。
-2. 每天选择一个 spot_poi_id 和一个 meal_poi_id，整趟行程选择一个 hotel_poi_id。
+2. 每天选择一个 spot_poi_id 和一个 meal_poi_id，整趟行程选择一个 hotel_poi_id；当节奏为“适中”时可通过 extra_spot_poi_ids 和 extra_meal_poi_ids 各补充 1 个同区域顺路 POI，当节奏为“紧凑”时可补充 1~2 个景点 POI 和 1 个餐饮 POI，“轻松”模式两项留空数组。
 3. 所有 ID 必须逐字来自对应类别候选；不要在名称字段中返回地点。
 4. 尽量避免重复景点和餐饮，并结合区域、偏好、节奏与额外要求安排。
 5. 只返回以下 JSON 结构：
@@ -393,15 +420,17 @@ def generate_dynamic_planner_draft(
       "spot_start_time": "10:00",
       "spot_end_time": "12:00",
       "spot_reason": "选择理由",
+      "extra_spot_poi_ids": [],
       "meal_poi_id": "餐饮候选 ID",
       "meal_notes": "用餐说明",
+      "extra_meal_poi_ids": [],
       "daily_note": "当天说明"
     }}
   ]
 }}
 """
 
-    print("[trip_planner_agent] 准备调用动态城市 Planner...")
+    logger.info("准备调用动态城市 Planner...")
     try:
         response = llm.invoke(
             [
@@ -410,10 +439,7 @@ def generate_dynamic_planner_draft(
             ]
         )
     except Exception as exc:
-        print(
-            "[trip_planner_agent] 动态城市 Planner 调用失败: "
-            f"{type(exc).__name__}: {exc}"
-        )
+        logger.warning("动态城市 Planner 调用失败: %s: %s", type(exc).__name__, exc)
         return None, empty_usage
 
     token_usage = _extract_token_usage(response)
@@ -426,24 +452,22 @@ def generate_dynamic_planner_draft(
 
     json_text = _extract_json_object(str(raw_text))
     if json_text is None:
-        print("[trip_planner_agent] 未能从动态城市 Planner 返回中提取 JSON。")
+        logger.warning("未能从动态城市 Planner 返回中提取 JSON。")
         return None, token_usage
 
     try:
         result = DynamicPlannerDraft.model_validate(json.loads(json_text))
     except Exception as exc:
-        print(
-            "[trip_planner_agent] 动态城市 Planner JSON 解析失败: "
-            f"{type(exc).__name__}: {exc}"
-        )
+        logger.warning("动态城市 Planner JSON 解析失败: %s: %s", type(exc).__name__, exc)
         return None, token_usage
 
     expected_indexes = list(range(1, day_count + 1))
     actual_indexes = sorted(day.day_index for day in result.days)
     if len(result.days) != day_count or actual_indexes != expected_indexes:
-        print(
-            "[trip_planner_agent] 动态城市 Planner 天数或 day_index 不匹配: "
-            f"expected={expected_indexes}, actual={actual_indexes}"
+        logger.warning(
+            "动态城市 Planner 天数或 day_index 不匹配: expected=%s actual=%s",
+            expected_indexes,
+            actual_indexes,
         )
         return None, token_usage
 
@@ -512,9 +536,11 @@ JSON 结构示例：
 }}
 """
 
-    print("[trip_planner_agent] 准备调用大模型进行单日编辑...")
-    print(f"[trip_planner_agent] model = {LLM_MODEL}")
-    print(f"[trip_planner_agent] base_url = {LLM_BASE_URL or '<DEFAULT>'}")
+    logger.info(
+        "准备调用大模型进行单日编辑: model=%s base_url=%s",
+        LLM_MODEL,
+        LLM_BASE_URL or "<DEFAULT>",
+    )
 
     try:
         response = llm.invoke(
@@ -524,11 +550,15 @@ JSON 结构示例：
             ]
         )
     except Exception as exc:
-        print(f"[trip_planner_agent] 单日编辑调用失败: {type(exc).__name__}: {exc}")
+        logger.warning("单日编辑调用失败: %s: %s", type(exc).__name__, exc)
         return None, empty_usage
 
     token_usage = _extract_token_usage(response)
-    print(f"[trip_planner_agent] 单日编辑调用完成。token: prompt={token_usage['prompt_tokens']}, completion={token_usage['completion_tokens']}")
+    logger.info(
+        "单日编辑调用完成: prompt=%s completion=%s",
+        token_usage["prompt_tokens"],
+        token_usage["completion_tokens"],
+    )
 
     raw_text = getattr(response, "content", "")
     if isinstance(raw_text, list):
@@ -539,8 +569,7 @@ JSON 结构示例：
 
     json_text = _extract_json_object(str(raw_text))
     if json_text is None:
-        print("[trip_planner_agent] 未能从单日编辑结果中提取 JSON。")
-        print(f"[trip_planner_agent] 原始返回预览: {str(raw_text)[:300]}")
+        logger.warning("未能从单日编辑结果中提取 JSON，预览: %s", str(raw_text)[:300])
         return None, token_usage
 
     try:
@@ -550,6 +579,5 @@ JSON 结构示例：
         normalized_payload = _normalize_day_edit_payload(payload)
         return DayEditDraft.model_validate(normalized_payload), token_usage
     except Exception as exc:
-        print(f"[trip_planner_agent] 单日编辑 JSON 解析失败: {type(exc).__name__}: {exc}")
-        print(f"[trip_planner_agent] 原始返回预览: {str(raw_text)[:300]}")
+        logger.warning("单日编辑 JSON 解析失败: %s: %s，预览: %s", type(exc).__name__, exc, str(raw_text)[:300])
         return None, token_usage

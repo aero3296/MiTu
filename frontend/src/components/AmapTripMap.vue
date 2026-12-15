@@ -33,6 +33,31 @@ const loadError = ref("");
 
 const amapKey = import.meta.env.VITE_AMAP_JS_KEY;
 
+function escapeHtml(value: string | null | undefined): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function sanitizeImageUrl(url: string | null | undefined): string | null {
+  const trimmed = String(url ?? "").trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 const validPoints = computed(() =>
   props.points.filter(
     (point) => point.longitude != null && point.latitude != null
@@ -63,6 +88,11 @@ function renderMarkers() {
   clearOverlays();
 
   const sorted = [...validPoints.value].sort((a, b) => a.dayIndex - b.dayIndex);
+  const dayCounts = new Map<number, number>();
+  sorted.forEach((point) => {
+    dayCounts.set(point.dayIndex, (dayCounts.get(point.dayIndex) ?? 0) + 1);
+  });
+  const daySeen = new Map<number, number>();
   const bounds: [number, number][] = [];
   const routePath: [number, number][] = [];
 
@@ -70,6 +100,13 @@ function renderMarkers() {
     const position: [number, number] = [point.longitude as number, point.latitude as number];
     bounds.push(position);
     routePath.push(position);
+
+    const seq = (daySeen.get(point.dayIndex) ?? 0) + 1;
+    daySeen.set(point.dayIndex, seq);
+    const dayLabel =
+      (dayCounts.get(point.dayIndex) ?? 1) > 1
+        ? `D${point.dayIndex}-${seq}`
+        : `D${point.dayIndex}`;
 
     const marker = new window.AMap.Marker({
       position,
@@ -88,13 +125,18 @@ function renderMarkers() {
             font-weight:700;
             white-space:nowrap;
             box-shadow:0 2px 6px rgba(0,0,0,0.18);
-          ">D${point.dayIndex}</div>
+          ">${dayLabel}</div>
         </div>
       `,
     });
 
-    const imageHtml = point.imageUrl
-      ? `<img src="${point.imageUrl}" alt="${point.name}" style="width:100%;height:100%;object-fit:cover;border-radius:8px;" />`
+    const safeName = escapeHtml(point.name);
+    const safeTheme = escapeHtml(point.theme);
+    const safeAddress = escapeHtml(point.address);
+    const safeImageUrl = sanitizeImageUrl(point.imageUrl);
+
+    const imageHtml = safeImageUrl
+      ? `<img src="${escapeHtml(safeImageUrl)}" alt="${safeName}" style="width:100%;height:100%;object-fit:cover;border-radius:8px;" />`
       : `<div style="width:100%;height:100%;display:grid;place-items:center;border-radius:8px;background:linear-gradient(135deg,#e8edff,#f0e8ff);color:#8b8fad;font-size:10px;">暂无图片</div>`;
 
     const bubble = new window.AMap.Marker({
@@ -114,7 +156,7 @@ function renderMarkers() {
             ${imageHtml}
           </div>
           <div style="padding:5px 8px 6px;">
-            <div style="font-size:11px;font-weight:600;color:#2d3748;line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${point.name}</div>
+            <div style="font-size:11px;font-weight:600;color:#2d3748;line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${safeName}</div>
           </div>
           <div style="
             position:absolute;
@@ -136,9 +178,9 @@ function renderMarkers() {
       offset: new window.AMap.Pixel(0, -32),
       content: `
         <div style="max-width:240px;padding:4px 2px;line-height:1.7;">
-          <strong>${point.name}</strong><br/>
-          <span>第${point.dayIndex}天 · ${point.theme}</span><br/>
-          <span>${point.address}</span>
+          <strong>${safeName}</strong><br/>
+          <span>第${point.dayIndex}天 · ${safeTheme}</span><br/>
+          <span>${safeAddress}</span>
         </div>
       `,
     });

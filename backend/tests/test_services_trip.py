@@ -206,3 +206,61 @@ def test_generate_trip_itinerary_includes_local_guide_context() -> None:
         or "崇圣寺三塔" in joined_spots
         or "洱海生态廊道" in joined_spots
     )
+
+
+def test_edit_trip_itinerary_rounds_ticket_cost_with_decimal(monkeypatch) -> None:
+    """编辑单日景点时应按 Decimal 精确四舍五入至两位小数，避免浮点尾数。"""
+
+    class FakeDayEditDraft:
+        theme = "更轻松的洱海慢游"
+        spot_name = "双廊古镇"
+        spot_description = "适合慢节奏逛古镇。"
+        meal_name = "海景下午茶"
+        meal_notes = "少辣，轻松休息。"
+        daily_note = "下午慢慢逛。"
+
+    monkeypatch.setattr(
+        trip_service,
+        "generate_day_edit_draft",
+        lambda request, target_day: (FakeDayEditDraft(), {"prompt_tokens": 20, "completion_tokens": 10}),
+    )
+    monkeypatch.setattr(trip_service, "_estimate_ticket_cost", lambda name, desc=None: 33.335)
+
+    request = build_trip_request().model_copy(update={"travelers": 3})
+    original_itinerary = generate_trip_itinerary(request)
+
+    edit_request = TripEditRequest(
+        trip_id=original_itinerary.trip_id,
+        current_itinerary=original_itinerary,
+        user_instruction="第二天改得更轻松一点",
+        edit_scope="day_2",
+        preserve_constraints=[],
+    )
+
+    updated_itinerary = edit_trip_itinerary(edit_request)
+
+    assert updated_itinerary.days[1].spots[0].estimated_cost == 100.01
+
+
+def test_preview_markdown_returns_utf8_charset() -> None:
+    """草稿 Markdown 预览接口应返回显式 utf-8 编码头。"""
+    from app.api.routes.export import preview_markdown
+
+    itinerary = generate_trip_itinerary(build_trip_request())
+    response = preview_markdown(itinerary)
+
+    assert response.headers["content-type"] == "text/markdown; charset=utf-8"
+
+
+def test_cors_middleware_allows_8088_origins() -> None:
+    """CORS 白名单应包含 Docker/本地 8088 前端端口来源。"""
+    from fastapi.middleware.cors import CORSMiddleware
+    from app.api.main import app
+
+    cors_middlewares = [
+        middleware for middleware in app.user_middleware if middleware.cls is CORSMiddleware
+    ]
+    assert cors_middlewares
+    allow_origins = cors_middlewares[0].kwargs["allow_origins"]
+    assert "http://localhost:8088" in allow_origins
+    assert "http://127.0.0.1:8088" in allow_origins

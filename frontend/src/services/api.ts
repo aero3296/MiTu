@@ -18,9 +18,141 @@ const api = axios.create({
   timeout: 120000,
 });
 
+export interface TripGenerationProgress {
+  stage: string;
+  message: string;
+  percent: number;
+}
+
+export class TripStreamError extends Error {
+  status?: number;
+  detail?: unknown;
+
+  constructor(message: string, status?: number, detail?: unknown) {
+    super(message);
+    this.name = "TripStreamError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
 export async function generateTrip(payload: TripRequestPayload): Promise<Itinerary> {
   const response = await api.post<Itinerary>("/trip/generate", payload);
   return response.data;
+}
+
+function parseSseBlock(rawBlock: string): { event: string; data: unknown } | null {
+  const lines = rawBlock.split(/\r?\n/);
+  let eventName = "message";
+  const dataLines: string[] = [];
+
+  for (const line of lines) {
+    if (line.startsWith("event:")) {
+      eventName = line.slice(6).trim();
+    } else if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trim());
+    }
+  }
+  if (!dataLines.length) {
+    return null;
+  }
+
+  const rawData = dataLines.join("\n");
+  try {
+    return { event: eventName, data: JSON.parse(rawData) };
+  } catch {
+    return { event: eventName, data: rawData };
+  }
+}
+
+export async function generateTripStream(
+  payload: TripRequestPayload,
+  onProgress?: (progress: TripGenerationProgress) => void,
+  signal?: AbortSignal,
+): Promise<Itinerary> {
+  const baseUrl = API_BASE_URL.replace(/\/$/, "");
+  const response = await fetch(`${baseUrl}/trip/generate/stream`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (response.status === 404 || response.status === 405 || !response.body) {
+    return generateTrip(payload);
+  }
+
+  if (!response.ok) {
+    let errorBody: unknown = null;
+    try {
+      errorBody = await response.json();
+    } catch {
+      errorBody = null;
+    }
+    const detail =
+      errorBody && typeof errorBody === "object" && "detail" in errorBody
+        ? (errorBody as { detail: unknown }).detail
+        : errorBody;
+    throw new TripStreamError("行程生成请求失败", response.status, detail);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let finalItinerary: Itinerary | null = null;
+
+  const processBlock = (block: string) => {
+    const parsed = parseSseBlock(block);
+    if (!parsed || !parsed.data || typeof parsed.data !== "object") {
+      return;
+    }
+    const data = parsed.data as Record<string, unknown>;
+    if (parsed.event === "progress") {
+      onProgress?.({
+        stage: String(data.stage ?? ""),
+        message: String(data.message ?? "正在处理..."),
+        percent: Number(data.percent ?? 0),
+      });
+    } else if (parsed.event === "result" && data.itinerary) {
+      onProgress?.({
+        stage: String(data.stage ?? "done"),
+        message: String(data.message ?? "行程生成完成"),
+        percent: Number(data.percent ?? 100),
+      });
+      finalItinerary = data.itinerary as Itinerary;
+    } else if (parsed.event === "error") {
+      const status = typeof data.status_code === "number" ? data.status_code : 500;
+      throw new TripStreamError("行程生成失败", status, data.detail);
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split(/\r?\n\r?\n/);
+    buffer = parts.pop() ?? "";
+    for (const part of parts) {
+      if (part.trim()) {
+        processBlock(part);
+      }
+    }
+  }
+
+  if (buffer.trim()) {
+    processBlock(buffer);
+  }
+
+  if (finalItinerary) {
+    return finalItinerary;
+  }
+
+  return generateTrip(payload);
 }
 
 export async function editTrip(payload: TripEditPayload): Promise<Itinerary> {

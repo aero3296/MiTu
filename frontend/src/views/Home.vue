@@ -3,7 +3,7 @@ import axios from "axios";
 import { computed, reactive, ref } from "vue";
 import { message } from "ant-design-vue";
 
-import { generateTrip } from "../services/api";
+import { generateTripStream, TripStreamError } from "../services/api";
 import type {
   Itinerary,
   TripRequestPayload,
@@ -52,12 +52,41 @@ const formState = reactive({
 });
 
 const isSubmitting = ref(false);
+const progressPercent = ref(0);
+const progressMessage = ref("");
+
+function parseStrictIsoDate(value: string): { year: number; month: number; day: number } | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!match) {
+    return null;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(year, month - 1, day);
+  if (
+    date.getFullYear() !== year ||
+    date.getMonth() !== month - 1 ||
+    date.getDate() !== day
+  ) {
+    return null;
+  }
+  return { year, month, day };
+}
 
 const dayCount = computed(() => {
-  const start = new Date(formState.startDate);
-  const end = new Date(formState.endDate);
-  const diff = end.getTime() - start.getTime();
-  return Number.isNaN(diff) ? 0 : Math.max(Math.floor(diff / 86400000) + 1, 0);
+  const start = parseStrictIsoDate(formState.startDate);
+  const end = parseStrictIsoDate(formState.endDate);
+  if (!start || !end) {
+    return 0;
+  }
+  const diffDays =
+    Math.floor(
+      (Date.UTC(end.year, end.month - 1, end.day) -
+        Date.UTC(start.year, start.month - 1, start.day)) /
+        86400000
+    ) + 1;
+  return diffDays >= 1 ? diffDays : 0;
 });
 
 function togglePreference(list: string[], value: string) {
@@ -69,12 +98,7 @@ function togglePreference(list: string[], value: string) {
   }
 }
 
-function getBackendErrorMessage(data: unknown): string | null {
-  if (!data || typeof data !== "object" || !("detail" in data)) {
-    return null;
-  }
-
-  const detail = data.detail;
+function extractDetailMessage(detail: unknown): string | null {
   if (typeof detail === "string") {
     return detail;
   }
@@ -84,8 +108,17 @@ function getBackendErrorMessage(data: unknown): string | null {
   return null;
 }
 
+function getBackendErrorMessage(data: unknown): string | null {
+  if (!data || typeof data !== "object" || !("detail" in data)) {
+    return null;
+  }
+  return extractDetailMessage(data.detail);
+}
+
 async function handleSubmit() {
-  if (!formState.destination.trim() || dayCount.value < 1 || dayCount.value > 30) {
+  const validStart = parseStrictIsoDate(formState.startDate);
+  const validEnd = parseStrictIsoDate(formState.endDate);
+  if (!formState.destination.trim() || !validStart || !validEnd || dayCount.value < 1 || dayCount.value > 30) {
     message.warning("请填写目的地，并选择先后顺序正确的 1–30 天行程。");
     return;
   }
@@ -108,13 +141,21 @@ async function handleSubmit() {
   };
 
   isSubmitting.value = true;
+  progressPercent.value = 8;
+  progressMessage.value = "正在提交行程规划请求...";
   try {
-    const itinerary = await generateTrip(payload);
+    const itinerary = await generateTripStream(payload, (progress) => {
+      progressPercent.value = Math.max(progressPercent.value, progress.percent);
+      progressMessage.value = progress.message;
+    });
     message.success("行程生成成功，已切换到结果页。");
     emit("generated", itinerary);
   } catch (error) {
     console.error(error);
-    if (axios.isAxiosError(error)) {
+    if (error instanceof TripStreamError) {
+      const streamMessage = extractDetailMessage(error.detail);
+      message.error(streamMessage ?? `行程生成失败：后端返回 ${error.status ?? 500}。`);
+    } else if (axios.isAxiosError(error)) {
       if (error.code === "ECONNABORTED") {
         message.error("行程生成超时，模型返回较慢，请稍后再试。");
       } else if (error.response) {
@@ -128,6 +169,8 @@ async function handleSubmit() {
     }
   } finally {
     isSubmitting.value = false;
+    progressPercent.value = 0;
+    progressMessage.value = "";
   }
 }
 </script>
@@ -151,11 +194,11 @@ async function handleSubmit() {
       <div class="ios-form-row ios-form-row--3col">
         <div class="ios-field">
           <label class="ios-label">开始日期</label>
-          <input v-model="formState.startDate" class="ios-input" />
+          <input v-model="formState.startDate" type="date" class="ios-input" />
         </div>
         <div class="ios-field">
           <label class="ios-label">结束日期</label>
-          <input v-model="formState.endDate" class="ios-input" />
+          <input v-model="formState.endDate" type="date" class="ios-input" />
         </div>
         <div class="ios-field">
           <label class="ios-label">人数</label>
@@ -251,7 +294,16 @@ async function handleSubmit() {
       >
         {{ isSubmitting ? "正在生成中..." : "开始规划" }}
       </button>
-      <p class="submit-hint">生成成功后会直接展示真实行程</p>
+      <div v-if="isSubmitting" class="progress-panel" role="status" aria-live="polite">
+        <div class="progress-panel__track">
+          <div class="progress-panel__bar" :style="{ width: `${progressPercent}%` }" />
+        </div>
+        <div class="progress-panel__meta">
+          <span>{{ progressMessage }}</span>
+          <span>{{ progressPercent }}%</span>
+        </div>
+      </div>
+      <p v-else class="submit-hint">生成成功后会直接展示真实行程</p>
     </div>
   </section>
 </template>
@@ -440,6 +492,38 @@ async function handleSubmit() {
   margin-top: 10px;
   font-size: 13px;
   color: #8E8E93;
+}
+
+.progress-panel {
+  max-width: 420px;
+  margin: 14px auto 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #FFFFFF;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.progress-panel__track {
+  height: 6px;
+  border-radius: 999px;
+  background: #E5E5EA;
+  overflow: hidden;
+}
+
+.progress-panel__bar {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #007AFF, #34C759);
+  transition: width 0.3s ease;
+}
+
+.progress-panel__meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: #636366;
 }
 
 @media (max-width: 768px) {

@@ -1,4 +1,11 @@
+import json
+import logging
+import queue
+import threading
+from typing import Any
+
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
 
 from app.models.schemas import (
     Itinerary,
@@ -27,24 +34,38 @@ from app.services.storage_service import (
     save_itinerary,
 )
 from app.services.trip_service import (
+    ProgressCallback,
     edit_trip_itinerary,
     generate_dynamic_trip_itinerary,
     generate_trip_itinerary,
 )
 
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/trip", tags=["trip"])
 
 
-@router.get("", response_model=TripListResponse)
-def list_trips() -> TripListResponse:
-    """返回已保存行程的摘要列表。"""
-    return list_saved_itineraries()
+def _format_sse(event: str, payload: dict[str, Any]) -> str:
+    """将事件名与 JSON 载荷编码为标准 SSE 消息块。"""
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-@router.post("/generate", response_model=Itinerary)
-def generate_trip(request: TripRequest) -> Itinerary:
-    """生成结构化 itinerary。"""
+def _emit_step(
+    progress_callback: ProgressCallback | None,
+    stage: str,
+    message: str,
+    percent: int,
+) -> None:
+    if progress_callback is not None:
+        progress_callback(stage, message, percent)
+
+
+def _execute_trip_generation(
+    request: TripRequest,
+    progress_callback: ProgressCallback | None = None,
+) -> Itinerary:
+    """执行城市解析、动态候选采集与行程生成编排。"""
+    _emit_step(progress_callback, "resolving_city", "正在识别目的地与覆盖范围...", 15)
     try:
         city_resolution = resolve_city(request.destination)
     except ValueError as exc:
@@ -100,6 +121,12 @@ def generate_trip(request: TripRequest) -> Itinerary:
         )
 
     if city_resolution.tier is CityCoverageTier.DYNAMIC:
+        _emit_step(
+            progress_callback,
+            "collecting_candidates",
+            "正在并发采集景点、餐饮与住宿 POI...",
+            35,
+        )
         try:
             candidate_pool = collect_city_candidate_pool(
                 city=city_resolution.city,
@@ -149,15 +176,113 @@ def generate_trip(request: TripRequest) -> Itinerary:
         normalized_request = request.model_copy(
             update={"destination": city_resolution.city},
         )
+        if progress_callback is None:
+            return generate_dynamic_trip_itinerary(normalized_request, candidate_pool)
         return generate_dynamic_trip_itinerary(
             normalized_request,
             candidate_pool,
+            progress_callback=progress_callback,
         )
 
     normalized_request = request.model_copy(
         update={"destination": city_resolution.city},
     )
-    return generate_trip_itinerary(normalized_request)
+    if progress_callback is None:
+        return generate_trip_itinerary(normalized_request)
+    return generate_trip_itinerary(
+        normalized_request,
+        progress_callback=progress_callback,
+    )
+
+
+@router.get("", response_model=TripListResponse)
+def list_trips() -> TripListResponse:
+    """返回已保存行程的摘要列表。"""
+    return list_saved_itineraries()
+
+
+@router.post("/generate", response_model=Itinerary)
+def generate_trip(request: TripRequest) -> Itinerary:
+    """生成结构化 itinerary。"""
+    return _execute_trip_generation(request)
+
+
+def iter_trip_generation_events(request: TripRequest):
+    """生成行程流式事件块（SSE 格式），同步迭代以便测试与 StreamingResponse 复用。"""
+    event_queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+
+    def push_progress(stage: str, message: str, percent: int) -> None:
+        event_queue.put(
+            (
+                "progress",
+                {
+                    "stage": stage,
+                    "message": message,
+                    "percent": percent,
+                },
+            )
+        )
+
+    def worker() -> None:
+        try:
+            itinerary = _execute_trip_generation(request, progress_callback=push_progress)
+            event_queue.put(
+                (
+                    "result",
+                    {
+                        "stage": "done",
+                        "message": "行程生成完成",
+                        "percent": 100,
+                        "itinerary": itinerary.model_dump(mode="json"),
+                    },
+                )
+            )
+        except HTTPException as exc:
+            event_queue.put(
+                (
+                    "error",
+                    {
+                        "status_code": exc.status_code,
+                        "detail": exc.detail,
+                    },
+                )
+            )
+        except Exception:
+            logger.exception("SSE 行程生成失败")
+            event_queue.put(
+                (
+                    "error",
+                    {
+                        "status_code": 500,
+                        "detail": {"message": "行程生成失败，请稍后重试。"},
+                    },
+                )
+            )
+        finally:
+            event_queue.put(None)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    while True:
+        item = event_queue.get()
+        if item is None:
+            break
+        event_name, payload = item
+        yield _format_sse(event_name, payload)
+
+
+@router.post("/generate/stream")
+def generate_trip_stream(request: TripRequest) -> StreamingResponse:
+    """以 SSE 流式返回行程生成各阶段进度与最终结果。"""
+    return StreamingResponse(
+        iter_trip_generation_events(request),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/stats", response_model=TokenStatsResponse)

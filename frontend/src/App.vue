@@ -1,13 +1,71 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { ref, watch } from "vue";
 
 import type { Itinerary } from "./types";
 import History from "./views/History.vue";
 import Home from "./views/Home.vue";
 import Result from "./views/Result.vue";
 
-const currentView = ref<"home" | "result" | "history">("home");
-const latestItinerary = ref<Itinerary | null>(null);
+const DRAFT_STORAGE_KEY = "mitu_draft_itinerary_v1";
+const VIEW_STORAGE_KEY = "mitu_active_view_v1";
+
+function loadStoredItinerary(): Itinerary | null {
+  try {
+    const raw = window.sessionStorage.getItem(DRAFT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      "trip_id" in parsed &&
+      "days" in parsed &&
+      Array.isArray((parsed as Itinerary).days)
+    ) {
+      return parsed as Itinerary;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function loadStoredView(hasDraft: boolean): "home" | "result" | "history" {
+  try {
+    const saved = window.sessionStorage.getItem(VIEW_STORAGE_KEY);
+    if (saved === "history") return "history";
+    if (saved === "result" && hasDraft) return "result";
+  } catch {
+    return "home";
+  }
+  return "home";
+}
+
+const latestItinerary = ref<Itinerary | null>(loadStoredItinerary());
+const currentView = ref<"home" | "result" | "history">(loadStoredView(latestItinerary.value !== null));
+
+watch(
+  latestItinerary,
+  (value) => {
+    try {
+      if (value) {
+        window.sessionStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(value));
+      } else {
+        window.sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+      }
+    } catch {
+      // sessionStorage 不可用时忽略
+    }
+  },
+  { deep: true },
+);
+
+watch(currentView, (view) => {
+  try {
+    window.sessionStorage.setItem(VIEW_STORAGE_KEY, view);
+  } catch {
+    // sessionStorage 不可用时忽略
+  }
+});
 
 function handleGenerated(itinerary: Itinerary) {
   latestItinerary.value = itinerary;

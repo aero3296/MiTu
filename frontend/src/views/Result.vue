@@ -3,10 +3,14 @@ import { computed, ref, watch } from "vue";
 import { message } from "ant-design-vue";
 
 import AmapTripMap from "../components/AmapTripMap.vue";
+import BudgetPanel from "../components/result/BudgetPanel.vue";
+import DayScheduleList from "../components/result/DayScheduleList.vue";
+import TripEditPanel from "../components/result/TripEditPanel.vue";
+import WeatherPanel from "../components/result/WeatherPanel.vue";
 import {
   editTrip,
-  fetchWeatherForecast,
   exportDraft,
+  fetchWeatherForecast,
   saveTrip,
 } from "../services/api";
 import type { Itinerary, WeatherForecastResponse } from "../types";
@@ -38,43 +42,11 @@ function formatShortDate(dateText?: string | null): string {
   return parts.length !== 3 ? dateText : `${parts[1]}-${parts[2]}`;
 }
 
-function formatWeatherDate(dateText?: string | null, week?: string | null): string {
-  const weekdayMap: Record<string, string> = {
-    "1": "周一", "2": "周二", "3": "周三", "4": "周四",
-    "5": "周五", "6": "周六", "7": "周日",
-  };
-  const weekday = week ? weekdayMap[week] || `周${week}` : "";
-  return [formatShortDate(dateText), weekday].filter(Boolean).join(" ");
-}
-
-const budgetItems = computed(() => {
-  if (!props.itinerary) return [];
-  const b = props.itinerary.budget_breakdown;
-  return [
-    { label: "景点门票", value: `¥${b.tickets.toFixed(2)}` },
-    { label: "酒店住宿", value: `¥${b.hotel.toFixed(2)}` },
-    { label: "餐饮费用", value: `¥${b.meals.toFixed(2)}` },
-    { label: "交通费用", value: `¥${b.transport.toFixed(2)}` },
-    { label: "预留费用", value: `¥${b.other.toFixed(2)}` },
-  ];
-});
-
-const dayBudgetItems = computed(() => {
-  if (!props.itinerary) return [];
-  return props.itinerary.days.map((day) => {
-    const tickets = day.spots.reduce((s, sp) => s + (sp.estimated_cost ?? 0), 0);
-    const meals = day.meals.reduce((s, m) => s + (m.estimated_cost ?? 0), 0);
-    const transport = day.transport.reduce((s, t) => s + (t.estimated_cost ?? 0), 0);
-    const hotel = day.hotel?.estimated_cost ?? 0;
-    return { key: day.day_index, title: `第${day.day_index}天`, subtitle: day.theme || "", tickets, meals, transport, hotel, total: tickets + meals + transport + hotel };
-  });
-});
-
 const mapPoints = computed(() => {
   if (!props.itinerary) return [];
   return props.itinerary.days.flatMap((day) =>
-    day.spots.map((spot) => ({
-      key: `${day.day_index}-${spot.name}`,
+    day.spots.map((spot, spotIndex) => ({
+      key: `${day.day_index}-${spotIndex}-${spot.name}`,
       dayIndex: day.day_index,
       date: day.date || "待定",
       theme: day.theme || "",
@@ -85,7 +57,7 @@ const mapPoints = computed(() => {
       poiId: spot.poi_id,
       imageUrl: spot.image_url,
       description: spot.description || "暂无说明",
-    }))
+    })),
   );
 });
 
@@ -102,8 +74,13 @@ const hasRainyWeather = computed(() => rainWeatherKeywords.some((k) => weatherTe
 
 const displayTips = computed(() => {
   if (!props.itinerary) return [];
-  const tips = props.itinerary.tips.map((t) => t.trim()).filter(Boolean).filter((t) => !technicalTipKeywords.some((k) => t.includes(k)));
-  const weatherAware = hasRainyWeather.value ? tips.filter((t) => !sunnyTipKeywords.some((k) => t.includes(k))) : tips;
+  const tips = props.itinerary.tips
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .filter((t) => !technicalTipKeywords.some((k) => t.includes(k)));
+  const weatherAware = hasRainyWeather.value
+    ? tips.filter((t) => !sunnyTipKeywords.some((k) => t.includes(k)))
+    : tips;
   if (hasRainyWeather.value) {
     weatherAware.push("天气可能有雨，建议随身带伞或轻便雨衣。");
     weatherAware.push("阴雨天路面湿滑，建议穿防滑鞋。");
@@ -121,57 +98,96 @@ function markImageAsFailed(pointKey: string) {
 }
 
 async function loadWeather() {
-  if (!props.itinerary?.destination) { weather.value = null; return; }
+  if (!props.itinerary?.destination) {
+    weather.value = null;
+    return;
+  }
   weatherLoading.value = true;
   weatherError.value = "";
   try {
     const result = await fetchWeatherForecast(props.itinerary.destination);
     weather.value = result.days.length ? result : null;
     if (!weather.value) weatherError.value = "暂无天气数据，请在出行前自行确认。";
+  } catch {
+    weather.value = null;
+    weatherError.value = "天气信息加载失败。";
+  } finally {
+    weatherLoading.value = false;
   }
-  catch { weather.value = null; weatherError.value = "天气信息加载失败。"; }
-  finally { weatherLoading.value = false; }
 }
 
-watch(() => props.itinerary?.destination, () => { void loadWeather(); }, { immediate: true });
-watch(() => props.itinerary?.trip_id, () => {
-  const first = props.itinerary?.days[0];
-  editScope.value = first ? `day_${first.day_index}` : "day_1";
-}, { immediate: true });
+watch(
+  () => props.itinerary?.destination,
+  () => {
+    void loadWeather();
+  },
+  { immediate: true },
+);
+
+watch(
+  () => props.itinerary?.trip_id,
+  () => {
+    const first = props.itinerary?.days[0];
+    editScope.value = first ? `day_${first.day_index}` : "day_1";
+  },
+  { immediate: true },
+);
 
 async function downloadPlan(format: "pdf" | "markdown") {
   const it = buildVisibleItinerary();
   if (!it) return;
   const busy = format === "pdf" ? exportingPdf : exportingMarkdown;
   busy.value = true;
-  try { await exportDraft(it, format); }
-  catch { message.error("导出失败，当前草稿已保留。"); }
-  finally { busy.value = false; }
+  try {
+    await exportDraft(it, format);
+  } catch {
+    message.error("导出失败，当前草稿已保留。");
+  } finally {
+    busy.value = false;
+  }
 }
 
 async function handleSave() {
-  const it = buildVisibleItinerary(); if (!it) return;
+  const it = buildVisibleItinerary();
+  if (!it) return;
   saving.value = true;
-  try { await saveTrip(it); message.success("行程已保存。"); }
-  catch { message.error("保存行程失败。"); }
-  finally { saving.value = false; }
+  try {
+    await saveTrip(it);
+    message.success("行程已保存。");
+  } catch {
+    message.error("保存行程失败。");
+  } finally {
+    saving.value = false;
+  }
 }
 
 async function handleEdit() {
   if (!props.itinerary) return;
   const instruction = editInstruction.value.trim();
-  if (!instruction) { message.warning("请先输入想如何调整行程。"); return; }
+  if (!instruction) {
+    message.warning("请先输入想如何调整行程。");
+    return;
+  }
   editing.value = true;
   try {
-    const updated = await editTrip({ trip_id: props.itinerary.trip_id, current_itinerary: props.itinerary, user_instruction: instruction, edit_scope: editScope.value, preserve_constraints: ["保留预算结构", "保留目的地和旅行日期"] });
+    const updated = await editTrip({
+      trip_id: props.itinerary.trip_id,
+      current_itinerary: props.itinerary,
+      user_instruction: instruction,
+      edit_scope: editScope.value,
+      preserve_constraints: ["保留预算结构", "保留目的地和旅行日期"],
+    });
     if (updated.edit_status !== "applied") {
       message.info("未找到可执行的调整，已保留原行程。可尝试“取消景点”或“更轻松”。");
       return;
     }
     emit("updated", updated);
     message.success("行程已智能调整。");
-  } catch { message.error("智能调整失败。"); }
-  finally { editing.value = false; }
+  } catch {
+    message.error("智能调整失败。");
+  } finally {
+    editing.value = false;
+  }
 }
 </script>
 
@@ -182,14 +198,20 @@ async function handleEdit() {
       <div class="sidebar__section">
         <div class="sidebar__label">操作</div>
         <button class="ios-btn ios-btn--text" @click="$emit('backHome')">← 返回规划</button>
-        <button class="ios-btn ios-btn--text" :disabled="saving" @click="handleSave">{{ saving ? "保存中..." : "保存行程" }}</button>
+        <button class="ios-btn ios-btn--text" :disabled="saving" @click="handleSave">
+          {{ saving ? "保存中..." : "保存行程" }}
+        </button>
         <button class="ios-btn ios-btn--text" @click="$emit('viewHistory')">历史列表</button>
       </div>
       <div class="sidebar__divider" />
       <div class="sidebar__section">
         <div class="sidebar__label">导出</div>
-        <button class="ios-btn ios-btn--text" :disabled="exportingPdf" @click="downloadPlan('pdf')">{{ exportingPdf ? "准备中..." : "导出 PDF" }}</button>
-        <button class="ios-btn ios-btn--text" :disabled="exportingMarkdown" @click="downloadPlan('markdown')">{{ exportingMarkdown ? "准备中..." : "导出 Markdown" }}</button>
+        <button class="ios-btn ios-btn--text" :disabled="exportingPdf" @click="downloadPlan('pdf')">
+          {{ exportingPdf ? "准备中..." : "导出 PDF" }}
+        </button>
+        <button class="ios-btn ios-btn--text" :disabled="exportingMarkdown" @click="downloadPlan('markdown')">
+          {{ exportingMarkdown ? "准备中..." : "导出 Markdown" }}
+        </button>
       </div>
     </aside>
 
@@ -198,8 +220,14 @@ async function handleEdit() {
       <!-- 行程概览 -->
       <div class="ios-card">
         <h2 class="ios-card__title">{{ itinerary.destination }}旅行计划</h2>
-        <div class="ios-info"><span class="ios-info__label">行程 ID</span><span style="overflow-wrap:anywhere">{{ itinerary.trip_id }}</span></div>
-        <div class="ios-info"><span class="ios-info__label">日期</span><span>{{ itinerary.days[0]?.date || "待定" }} 至 {{ itinerary.days[itinerary.days.length - 1]?.date || "待定" }}</span></div>
+        <div class="ios-info">
+          <span class="ios-info__label">行程 ID</span>
+          <span data-testid="trip-id-value" style="overflow-wrap:anywhere">{{ itinerary.trip_id }}</span>
+        </div>
+        <div class="ios-info">
+          <span class="ios-info__label">日期</span>
+          <span>{{ itinerary.days[0]?.date || "待定" }} 至 {{ itinerary.days[itinerary.days.length - 1]?.date || "待定" }}</span>
+        </div>
         <p class="ios-summary">{{ itinerary.summary }}</p>
         <div v-if="displayTips.length" class="ios-tips">
           <div class="ios-tips__title">旅行提示</div>
@@ -207,21 +235,8 @@ async function handleEdit() {
         </div>
       </div>
 
-      <!-- 预算 -->
-      <div class="ios-card">
-        <div class="ios-card__header">预算明细</div>
-        <p v-if="itinerary.budget_limit != null">共 {{ itinerary.travelers }} 人 · 预算 ¥{{ itinerary.budget_limit.toFixed(2) }} · 费用仅供参考</p>
-        <div class="ios-budget-grid">
-          <div v-for="item in budgetItems" :key="item.label" class="ios-budget-item">
-            <span class="ios-budget-item__label">{{ item.label }}</span>
-            <span class="ios-budget-item__value">{{ item.value }}</span>
-          </div>
-        </div>
-        <div class="ios-budget-total">
-          <span>预估总费用</span>
-          <strong>¥{{ itinerary.estimated_budget.toFixed(2) }}</strong>
-        </div>
-      </div>
+      <!-- 预算与按天花费（前一个卡放在左/右栅格，按天花费自动跨整行） -->
+      <BudgetPanel :itinerary="itinerary" />
 
       <!-- 地图 -->
       <div class="ios-card ios-card--map">
@@ -230,55 +245,26 @@ async function handleEdit() {
       </div>
 
       <!-- 天气 -->
-      <div class="ios-card">
-        <div class="ios-card__header">天气信息</div>
-        <div v-if="weatherLoading" class="ios-empty">正在加载...</div>
-        <div v-else-if="weatherError" class="ios-empty">{{ weatherError }}</div>
-        <div v-else-if="weather" class="ios-weather-grid">
-          <div v-for="day in weather.days" :key="`${day.date}-${day.week}`" class="ios-weather-item">
-            <div class="ios-weather-item__date">{{ formatWeatherDate(day.date, day.week) }}</div>
-            <div class="ios-weather-item__temp">{{ day.day_temp || "-" }}° / {{ day.night_temp || "-" }}°</div>
-            <div class="ios-weather-item__desc">{{ day.day_weather || "未知" }} / {{ day.night_weather || "未知" }}</div>
-          </div>
-        </div>
-        <div v-else class="ios-empty">暂无天气信息</div>
-      </div>
+      <WeatherPanel :loading="weatherLoading" :error="weatherError" :weather="weather" />
 
       <!-- 智能调整 -->
-      <div class="ios-card ios-card--full">
-        <div class="ios-card__header">智能调整行程</div>
-        <div class="ios-edit-row">
-          <select v-model="editScope" class="ios-select">
-            <option v-for="day in itinerary.days" :key="day.day_index" :value="`day_${day.day_index}`">第{{ day.day_index }}天 · {{ day.theme || "" }}</option>
-          </select>
-          <button class="ios-btn ios-btn--primary ios-btn--sm" :disabled="editing" @click="handleEdit">{{ editing ? "调整中..." : "智能调整" }}</button>
-        </div>
-        <textarea v-model="editInstruction" class="ios-textarea" rows="2" placeholder="例如：第二天轻松一点，不要安排太满。" />
-      </div>
-
-      <!-- 按天花费 -->
-      <div class="ios-card ios-card--full">
-        <div class="ios-card__header">按天花费</div>
-        <div class="ios-day-budget-grid">
-          <div v-for="item in dayBudgetItems" :key="item.key" class="ios-day-budget">
-            <div class="ios-day-budget__head"><span>{{ item.title }}</span><span>{{ item.subtitle }}</span></div>
-            <div class="ios-day-budget__body">
-              <div class="ios-row-between"><span>门票</span><span>¥{{ item.tickets.toFixed(2) }}</span></div>
-              <div class="ios-row-between"><span>餐饮</span><span>¥{{ item.meals.toFixed(2) }}</span></div>
-              <div class="ios-row-between"><span>交通</span><span>¥{{ item.transport.toFixed(2) }}</span></div>
-              <div class="ios-row-between"><span>住宿</span><span>¥{{ item.hotel.toFixed(2) }}</span></div>
-              <div class="ios-row-between ios-row-between--bold"><span>当日合计</span><span>¥{{ item.total.toFixed(2) }}</span></div>
-            </div>
-          </div>
-        </div>
-      </div>
+      <TripEditPanel
+        v-model:edit-scope="editScope"
+        v-model:edit-instruction="editInstruction"
+        :days="itinerary.days"
+        :editing="editing"
+        @submit="handleEdit"
+      />
 
       <!-- 地图点位明细 -->
       <div class="ios-card ios-card--full">
         <div class="ios-card__header">地图点位明细</div>
         <div class="ios-point-grid">
           <div v-for="point in mapPoints" :key="point.key" class="ios-point">
-            <div class="ios-point__head"><span>第{{ point.dayIndex }}天 · {{ point.name }}</span><span>{{ formatShortDate(point.date) }}</span></div>
+            <div class="ios-point__head">
+              <span>第{{ point.dayIndex }}天 · {{ point.name }}</span>
+              <span>{{ formatShortDate(point.date) }}</span>
+            </div>
             <img
               v-if="point.imageUrl && !failedImageKeys.has(point.key)"
               class="ios-point__img"
@@ -295,27 +281,7 @@ async function handleEdit() {
       </div>
 
       <!-- 每日行程 -->
-      <div class="ios-card ios-card--full">
-        <div class="ios-card__header">每日行程</div>
-        <div class="ios-day-list">
-          <details v-for="day in itinerary.days" :key="day.day_index" class="ios-day" :open="day.day_index === 1">
-            <summary class="ios-day__head">
-              <span>第{{ day.day_index }}天 · {{ day.theme || "" }}</span>
-              <span class="ios-muted">{{ formatShortDate(day.date) }}</span>
-            </summary>
-            <div class="ios-day__body">
-              <div><span class="ios-muted">主要景点：</span>{{ day.spots[0]?.name || "未安排" }}</div>
-              <div><span class="ios-muted">景点地址：</span>{{ day.spots[0]?.address || day.spots[0]?.location || "待补充" }}</div>
-              <div><span class="ios-muted">餐饮建议：</span>{{ day.meals[0]?.name || "未安排" }}</div>
-              <div><span class="ios-muted">餐饮地址：</span>{{ day.meals[0]?.address || "待补充" }}</div>
-              <div><span class="ios-muted">住宿安排：</span>{{ day.hotel?.name || "未安排" }}</div>
-              <div><span class="ios-muted">住宿地址：</span>{{ day.hotel?.address || day.hotel?.location || "待补充" }}</div>
-              <div><span class="ios-muted">交通信息：</span>{{ day.transport[0]?.distance_km != null ? `${day.transport[0].distance_km.toFixed(2)} km / ${day.transport[0].estimated_minutes ?? 0} 分钟` : day.transport[0]?.duration || "待补充" }}</div>
-              <div><span class="ios-muted">备注：</span>{{ day.notes[day.notes.length - 1] || "无" }}</div>
-            </div>
-          </details>
-        </div>
-      </div>
+      <DayScheduleList :days="itinerary.days" />
     </div>
   </section>
 
@@ -335,7 +301,6 @@ async function handleEdit() {
   gap: 16px;
 }
 
-/* 侧边栏 */
 .sidebar {
   align-self: start;
   position: sticky;
@@ -368,7 +333,6 @@ async function handleEdit() {
   margin: 8px 0;
 }
 
-/* iOS 按钮 */
 .ios-btn {
   border: none;
   border-radius: 8px;
@@ -382,30 +346,15 @@ async function handleEdit() {
 
 .ios-btn:active { transform: scale(0.97); }
 .ios-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.ios-btn--text { background: transparent; color: #007AFF; }
+.ios-btn--primary { background: #007AFF; color: #FFFFFF; }
 
-.ios-btn--text {
-  background: transparent;
-  color: #007AFF;
-}
-
-.ios-btn--primary {
-  background: #007AFF;
-  color: #FFFFFF;
-}
-
-.ios-btn--sm {
-  padding: 8px 16px;
-  font-size: 13px;
-}
-
-/* 主内容 */
 .result-content {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   gap: 12px;
 }
 
-/* iOS 卡片 */
 .ios-card {
   padding: 20px;
   border-radius: 12px;
@@ -432,7 +381,6 @@ async function handleEdit() {
   border-bottom: 0.5px solid rgba(0, 0, 0, 0.06);
 }
 
-/* 信息行 */
 .ios-info {
   display: flex;
   justify-content: space-between;
@@ -443,17 +391,9 @@ async function handleEdit() {
 }
 
 .ios-info__label { color: #8E8E93; }
-
-.ios-summary {
-  margin: 14px 0 0;
-  font-size: 14px;
-  line-height: 1.7;
-  color: #3C3C43;
-}
-
+.ios-summary { margin: 14px 0 0; font-size: 14px; line-height: 1.7; color: #3C3C43; }
 .ios-muted { color: #8E8E93; font-size: 13px; }
 
-/* 旅行提示 */
 .ios-tips {
   margin-top: 16px;
   padding: 14px 16px;
@@ -464,137 +404,6 @@ async function handleEdit() {
 .ios-tips__title { font-size: 13px; font-weight: 600; color: #3C3C43; margin-bottom: 8px; }
 .ios-tips ul { margin: 0; padding-left: 18px; font-size: 13px; color: #636366; line-height: 1.8; }
 
-/* 预算 */
-.ios-budget-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 8px;
-}
-
-.ios-budget-item {
-  display: flex;
-  justify-content: space-between;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: #F2F2F7;
-}
-
-.ios-budget-item__label { font-size: 13px; color: #8E8E93; }
-.ios-budget-item__value { font-size: 15px; font-weight: 600; color: #007AFF; }
-
-.ios-budget-total {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-top: 12px;
-  padding: 14px 16px;
-  border-radius: 10px;
-  background: #007AFF;
-  color: #FFFFFF;
-  font-size: 15px;
-}
-
-.ios-budget-total strong { font-size: 22px; }
-
-/* 天气 */
-.ios-weather-grid { display: grid; gap: 8px; }
-
-.ios-weather-item {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: #F2F2F7;
-}
-
-.ios-weather-item__date { font-size: 13px; font-weight: 600; color: #3C3C43; min-width: 60px; }
-.ios-weather-item__temp { font-size: 18px; font-weight: 700; color: #007AFF; min-width: 80px; }
-.ios-weather-item__desc { font-size: 13px; color: #636366; }
-
-.ios-empty { font-size: 14px; color: #8E8E93; }
-
-/* 智能调整 */
-.ios-edit-row {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  margin-bottom: 10px;
-}
-
-.ios-select {
-  flex: 1;
-  height: 36px;
-  padding: 0 12px;
-  border: 1px solid #D1D1D6;
-  border-radius: 8px;
-  font-size: 14px;
-  color: #1C1C1E;
-  background: #FFFFFF;
-  outline: none;
-}
-
-.ios-select:focus { border-color: #007AFF; }
-
-.ios-textarea {
-  width: 100%;
-  padding: 10px 12px;
-  border: 1px solid #D1D1D6;
-  border-radius: 8px;
-  font-size: 14px;
-  color: #1C1C1E;
-  background: #FFFFFF;
-  outline: none;
-  resize: vertical;
-  font-family: inherit;
-}
-
-.ios-textarea:focus { border-color: #007AFF; }
-
-/* 按天花费 */
-.ios-day-budget-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 10px;
-}
-
-.ios-day-budget {
-  border-radius: 10px;
-  overflow: hidden;
-  border: 0.5px solid rgba(0, 0, 0, 0.06);
-}
-
-.ios-day-budget__head {
-  display: flex;
-  justify-content: space-between;
-  padding: 10px 12px;
-  background: #F2F2F7;
-  font-size: 13px;
-  font-weight: 600;
-  color: #3C3C43;
-}
-
-.ios-day-budget__body {
-  display: grid;
-  gap: 6px;
-  padding: 12px;
-}
-
-.ios-row-between {
-  display: flex;
-  justify-content: space-between;
-  font-size: 13px;
-  color: #636366;
-}
-
-.ios-row-between--bold {
-  padding-top: 8px;
-  border-top: 0.5px solid rgba(0, 0, 0, 0.06);
-  font-weight: 600;
-  color: #1C1C1E;
-}
-
-/* 点位明细 */
 .ios-point-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
@@ -635,52 +444,6 @@ async function handleEdit() {
 .ios-point__info { padding: 6px 12px 0; font-size: 13px; color: #3C3C43; }
 .ios-point__desc { padding: 8px 12px 12px; font-size: 13px; color: #636366; line-height: 1.6; }
 
-/* 每日行程 */
-.ios-day-list { display: grid; gap: 8px; }
-
-.ios-day {
-  border-radius: 10px;
-  border: 0.5px solid rgba(0, 0, 0, 0.06);
-  overflow: hidden;
-}
-
-.ios-day__head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 12px 14px;
-  background: #F2F2F7;
-  font-size: 14px;
-  font-weight: 600;
-  color: #1C1C1E;
-  cursor: pointer;
-  list-style: none;
-}
-
-.ios-day__head::-webkit-details-marker { display: none; }
-
-.ios-day__head::after {
-  content: "▸";
-  font-size: 14px;
-  color: #8E8E93;
-  transition: transform 0.2s ease;
-}
-
-.ios-day[open] .ios-day__head::after {
-  transform: rotate(90deg);
-}
-
-.ios-day__body {
-  display: grid;
-  gap: 8px;
-  padding: 14px;
-  font-size: 14px;
-  color: #3C3C43;
-  line-height: 1.7;
-  border-top: 0.5px solid rgba(0, 0, 0, 0.06);
-}
-
-/* 空状态 */
 .empty-state { min-height: 400px; }
 
 @media (max-width: 960px) {
@@ -689,6 +452,6 @@ async function handleEdit() {
   .sidebar__section { flex-direction: row; flex-wrap: wrap; gap: 8px; }
   .sidebar__divider { display: none; }
   .sidebar__label { display: none; }
-  .result-content, .ios-budget-grid { grid-template-columns: 1fr; }
+  .result-content { grid-template-columns: 1fr; }
 }
 </style>

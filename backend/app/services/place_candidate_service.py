@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -247,51 +248,59 @@ def collect_city_candidate_pool(
     page_size: int = 25,
     minimum_counts: Mapping[PlaceCandidateCategory, int] | None = None,
 ) -> CityCandidatePool:
-    """采集城市三类候选，并计算是否达到动态规划最低覆盖。"""
+    """并发采集城市三类候选，并计算是否达到动态规划最低覆盖。"""
     normalized_city = normalize_city_name(city)
     resolved_minimums = dict(minimum_counts or DEFAULT_MINIMUM_COUNTS)
     candidates: dict[PlaceCandidateCategory, list[PlaceCandidate]] = {}
 
-    for category, (keyword, type_name) in _CATEGORY_SEARCHES.items():
-        try:
-            places = search_places(
-                keyword=keyword,
-                city=adcode or normalized_city,
-                page_size=page_size,
-                types=type_name,
-                city_limit=True,
-            )
-        except AmapServiceError as exc:
-            logger.warning(
-                "candidate collection failed: city=%s category=%s reason=%s message=%s",
-                normalized_city,
-                category.value,
-                exc.reason or "amap_error",
-                str(exc),
-            )
-            raise CandidateCollectionUnavailableError(
-                f"暂时无法获取“{normalized_city}”的{_CATEGORY_LABELS[category]}候选，请稍后重试。",
-                reason=exc.reason or "amap_error",
-                category=category.value,
-            ) from exc
-        except (httpx.HTTPError, RuntimeError) as exc:
-            logger.warning(
-                "candidate collection failed: city=%s category=%s reason=map_service_unavailable",
-                normalized_city,
-                category.value,
-            )
-            raise CandidateCollectionUnavailableError(
-                f"暂时无法获取“{normalized_city}”的{_CATEGORY_LABELS[category]}候选，请稍后重试。",
-                reason="map_service_unavailable",
-                category=category.value,
-            ) from exc
-        candidates[category] = _filter_candidates(
-            places,
-            city=normalized_city,
-            category=category,
-            adcode=adcode,
-            administrative_level=administrative_level,
+    def _fetch_category(category: PlaceCandidateCategory, keyword: str, type_name: str):
+        return search_places(
+            keyword=keyword,
+            city=adcode or normalized_city,
+            page_size=page_size,
+            types=type_name,
+            city_limit=True,
         )
+
+    with ThreadPoolExecutor(max_workers=len(_CATEGORY_SEARCHES)) as executor:
+        futures = {
+            category: executor.submit(_fetch_category, category, keyword, type_name)
+            for category, (keyword, type_name) in _CATEGORY_SEARCHES.items()
+        }
+        for category, future in futures.items():
+            try:
+                places = future.result()
+            except AmapServiceError as exc:
+                logger.warning(
+                    "candidate collection failed: city=%s category=%s reason=%s message=%s",
+                    normalized_city,
+                    category.value,
+                    exc.reason or "amap_error",
+                    str(exc),
+                )
+                raise CandidateCollectionUnavailableError(
+                    f"暂时无法获取“{normalized_city}”的{_CATEGORY_LABELS[category]}候选，请稍后重试。",
+                    reason=exc.reason or "amap_error",
+                    category=category.value,
+                ) from exc
+            except (httpx.HTTPError, RuntimeError) as exc:
+                logger.warning(
+                    "candidate collection failed: city=%s category=%s reason=map_service_unavailable",
+                    normalized_city,
+                    category.value,
+                )
+                raise CandidateCollectionUnavailableError(
+                    f"暂时无法获取“{normalized_city}”的{_CATEGORY_LABELS[category]}候选，请稍后重试。",
+                    reason="map_service_unavailable",
+                    category=category.value,
+                ) from exc
+            candidates[category] = _filter_candidates(
+                places,
+                city=normalized_city,
+                category=category,
+                adcode=adcode,
+                administrative_level=administrative_level,
+            )
 
     return CityCandidatePool(
         city=normalized_city,

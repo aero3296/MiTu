@@ -1,4 +1,5 @@
 import json
+import weakref
 
 from app.config import SessionLocal, engine
 from app.models.db_models import TripRecord
@@ -13,11 +14,17 @@ from app.models.schemas import (
 )
 
 
+_initialized_engines: weakref.WeakSet = weakref.WeakSet()
+
+
 def init_db() -> None:
-    """初始化数据库表结构。"""
+    """按当前 engine 实例幂等初始化数据库表结构。"""
+    if engine in _initialized_engines:
+        return
     from app.config import Base
 
     Base.metadata.create_all(bind=engine)
+    _initialized_engines.add(engine)
 
 
 def save_itinerary(itinerary: Itinerary) -> str:
@@ -107,13 +114,17 @@ def list_saved_itineraries() -> TripListResponse:
 
 
 def get_token_stats() -> TokenStatsResponse:
-    """统计所有已保存行程的 token 消耗。"""
+    """轻量统计所有已保存行程的 token 消耗（仅解析 token_usage 字段）。"""
     init_db()
 
     session = SessionLocal()
     try:
-        records = (
-            session.query(TripRecord)
+        rows = (
+            session.query(
+                TripRecord.trip_id,
+                TripRecord.destination,
+                TripRecord.itinerary_json,
+            )
             .order_by(TripRecord.updated_at.desc(), TripRecord.id.desc())
             .all()
         )
@@ -122,17 +133,19 @@ def get_token_stats() -> TokenStatsResponse:
         total_prompt = 0
         total_completion = 0
 
-        for record in records:
-            itinerary_data = json.loads(record.itinerary_json)
-            itinerary = Itinerary(**itinerary_data)
-            usage = itinerary.token_usage
-            if usage is None:
-                usage = TokenUsage()
+        for trip_id, destination, itinerary_json in rows:
+            itinerary_data = json.loads(itinerary_json)
+            raw_usage = itinerary_data.get("token_usage")
+            usage = (
+                TokenUsage.model_validate(raw_usage)
+                if isinstance(raw_usage, dict)
+                else TokenUsage()
+            )
 
             items.append(
                 TripTokenStatsItem(
-                    trip_id=record.trip_id,
-                    destination=record.destination,
+                    trip_id=trip_id,
+                    destination=destination,
                     token_usage=usage,
                 )
             )

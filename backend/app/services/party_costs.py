@@ -6,8 +6,13 @@ from app.models.schemas import Itinerary
 _CENT = Decimal("0.01")
 
 
+def scale_cost(cost: float, factor: int | Decimal) -> float:
+    """按比例缩放费用并按人民币分四舍五入。"""
+    return float((Decimal(str(cost)) * Decimal(factor)).quantize(_CENT, rounding=ROUND_HALF_UP))
+
+
 def _scale(cost: float, factor: Decimal) -> float:
-    return float((Decimal(str(cost)) * factor).quantize(_CENT, rounding=ROUND_HALF_UP))
+    return scale_cost(cost, factor)
 
 
 def public_transit(mode: str | None) -> bool:

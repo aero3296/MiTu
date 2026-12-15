@@ -46,7 +46,7 @@ def export_trip_pdf(trip_id: str) -> Response:
 @router.post("/preview/markdown")
 def preview_markdown(itinerary: Itinerary) -> PlainTextResponse:
     draft = TripDetailResponse(trip_id=itinerary.trip_id, itinerary=itinerary)
-    return PlainTextResponse(itinerary_to_markdown(draft), media_type="text/markdown")
+    return PlainTextResponse(itinerary_to_markdown(draft), media_type="text/markdown; charset=utf-8")
 
 
 @router.post("/preview/pdf")

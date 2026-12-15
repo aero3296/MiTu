@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any
 
 from app.config import (
@@ -18,8 +19,34 @@ except ImportError:  # pragma: no cover - 依赖未安装时优雅降级
 
 
 logger = logging.getLogger(__name__)
+REDIS_SOCKET_TIMEOUT_SECONDS = 1.5
+REDIS_RETRY_COOLDOWN_SECONDS = 30.0
+
 _redis_client: Any | None = None
 _redis_unavailable_logged = False
+_redis_retry_after: float = 0.0
+
+
+def reset_redis_client_state() -> None:
+    """重置 Redis 客户端缓存状态（便于单测隔离）。"""
+    global _redis_client
+    global _redis_unavailable_logged
+    global _redis_retry_after
+    _redis_client = None
+    _redis_unavailable_logged = False
+    _redis_retry_after = 0.0
+
+
+def _mark_redis_unavailable(exc: Exception) -> None:
+    """连接或读写失败时重置客户端并进入冷却期，避免连续阻塞。"""
+    global _redis_client
+    global _redis_unavailable_logged
+    global _redis_retry_after
+    _redis_client = None
+    _redis_retry_after = time.monotonic() + REDIS_RETRY_COOLDOWN_SECONDS
+    if not _redis_unavailable_logged:
+        logger.warning("Redis 连接异常，将在 %.0f 秒后重试：%s", REDIS_RETRY_COOLDOWN_SECONDS, exc)
+        _redis_unavailable_logged = True
 
 
 def _build_key(key: str) -> str:
@@ -28,9 +55,10 @@ def _build_key(key: str) -> str:
 
 
 def _get_redis_client():
-    """懒加载 Redis 客户端；不可用时返回 None。"""
+    """懒加载 Redis 客户端；不可用或冷却期中返回 None，冷却后自动重连。"""
     global _redis_client
     global _redis_unavailable_logged
+    global _redis_retry_after
 
     if not REDIS_ENABLED:
         return None
@@ -41,16 +69,23 @@ def _get_redis_client():
         return None
     if _redis_client is not None:
         return _redis_client
+    if _redis_retry_after > 0 and time.monotonic() < _redis_retry_after:
+        return None
 
     try:
-        client = redis.Redis.from_url(REDIS_URL, decode_responses=True)
+        client = redis.Redis.from_url(
+            REDIS_URL,
+            decode_responses=True,
+            socket_connect_timeout=REDIS_SOCKET_TIMEOUT_SECONDS,
+            socket_timeout=REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         client.ping()
         _redis_client = client
+        _redis_unavailable_logged = False
+        _redis_retry_after = 0.0
         return _redis_client
     except Exception as exc:  # pragma: no cover - 连接问题时优雅降级
-        if not _redis_unavailable_logged:
-            logger.warning("Redis 连接失败，缓存功能将被跳过：%s", exc)
-            _redis_unavailable_logged = True
+        _mark_redis_unavailable(exc)
         return None
 
 
@@ -67,6 +102,7 @@ def get_cached_json(key: str) -> Any | None:
         return json.loads(raw_value)
     except Exception as exc:  # pragma: no cover - 缓存失败不影响主流程
         logger.debug("读取 Redis 缓存失败：%s", exc)
+        _mark_redis_unavailable(exc)
         return None
 
 
@@ -85,4 +121,5 @@ def set_cached_json(
         client.set(_build_key(key), json.dumps(value, ensure_ascii=False), ex=ttl)
     except Exception as exc:  # pragma: no cover - 缓存失败不影响主流程
         logger.debug("写入 Redis 缓存失败：%s", exc)
+        _mark_redis_unavailable(exc)
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any
 
 import httpx
@@ -41,6 +42,32 @@ def _build_client() -> httpx.Client:
     return httpx.Client(timeout=AMAP_TIMEOUT_SECONDS)
 
 
+_default_build_client = _build_client
+_shared_client: httpx.Client | None = None
+_shared_client_lock = threading.Lock()
+
+
+def _get_shared_client() -> httpx.Client:
+    """获取复用的模块级高德 HTTP 连接池客户端。"""
+    global _shared_client
+    with _shared_client_lock:
+        if _shared_client is None or _shared_client.is_closed:
+            _shared_client = httpx.Client(
+                timeout=AMAP_TIMEOUT_SECONDS,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+        return _shared_client
+
+
+def close_shared_client() -> None:
+    """关闭复用的模块级 HTTP 客户端。"""
+    global _shared_client
+    with _shared_client_lock:
+        if _shared_client is not None:
+            _shared_client.close()
+            _shared_client = None
+
+
 def _request_amap(path: str, params: dict[str, Any]) -> dict[str, Any]:
     """调用高德地图 API 并返回 JSON 结果。"""
     _ensure_amap_api_key()
@@ -51,10 +78,16 @@ def _request_amap(path: str, params: dict[str, Any]) -> dict[str, Any]:
     }
 
     try:
-        with _build_client() as client:
+        if _build_client is _default_build_client:
+            client = _get_shared_client()
             response = client.get(f"{AMAP_BASE_URL}{path}", params=request_params)
             response.raise_for_status()
             payload = response.json()
+        else:
+            with _build_client() as client:
+                response = client.get(f"{AMAP_BASE_URL}{path}", params=request_params)
+                response.raise_for_status()
+                payload = response.json()
     except httpx.TimeoutException as exc:
         raise AmapServiceError(
             "高德地图接口请求超时。",
@@ -440,10 +473,27 @@ def _geocode_place_text(place_text: str | None, city: str | None = None) -> dict
     return None
 
 
-def _enrich_transport(transport: TransportItem, city: str | None = None) -> bool:
-    """补全单段交通的距离和耗时信息。"""
-    origin = _geocode_place_text(transport.from_place, city=city)
-    destination = _geocode_place_text(transport.to_place, city=city)
+def _enrich_transport(
+    transport: TransportItem,
+    city: str | None = None,
+    coord_cache: dict[str, dict[str, Any]] | None = None,
+) -> bool:
+    """补全单段交通的距离和耗时信息，优先复用本次请求内的地点坐标缓存。"""
+    origin_key = _normalize_cache_text(transport.from_place)
+    dest_key = _normalize_cache_text(transport.to_place)
+
+    origin = coord_cache.get(origin_key) if coord_cache and origin_key else None
+    if origin is None:
+        origin = _geocode_place_text(transport.from_place, city=city)
+        if coord_cache is not None and origin_key and origin is not None:
+            coord_cache[origin_key] = origin
+
+    destination = coord_cache.get(dest_key) if coord_cache and dest_key else None
+    if destination is None:
+        destination = _geocode_place_text(transport.to_place, city=city)
+        if coord_cache is not None and dest_key and destination is not None:
+            coord_cache[dest_key] = destination
+
     if not origin or not destination:
         return False
 
@@ -469,27 +519,92 @@ def _enrich_transport(transport: TransportItem, city: str | None = None) -> bool
 
 
 def enrich_itinerary_with_map_data(itinerary: Itinerary, city: str | None = None) -> Itinerary:
-    """使用高德服务补全 itinerary 里的地图字段。"""
+    """使用高德服务补全 itinerary 里的地图字段，并在单次请求内去重复用坐标。"""
     enriched_count = 0
+    target_city = city or itinerary.destination
+    place_coord_cache: dict[str, dict[str, Any]] = {}
+    hotel_cache: dict[str, dict[str, Any]] = {}
 
     for day in itinerary.days:
         for spot in day.spots:
+            spot_key = _normalize_cache_text(spot.name)
+            if spot.latitude is not None and spot.longitude is not None and spot.poi_id:
+                if spot_key:
+                    place_coord_cache[spot_key] = {
+                        "latitude": spot.latitude,
+                        "longitude": spot.longitude,
+                        "address": spot.address,
+                        "poi_id": spot.poi_id,
+                        "image_url": spot.image_url,
+                    }
+                continue
+
+            cached_spot = place_coord_cache.get(spot_key) if spot_key else None
+            if cached_spot is not None and cached_spot.get("poi_id"):
+                spot.address = cached_spot.get("address") or spot.address
+                spot.image_url = cached_spot.get("image_url") or spot.image_url
+                spot.latitude = cached_spot.get("latitude")
+                spot.longitude = cached_spot.get("longitude")
+                spot.poi_id = cached_spot.get("poi_id") or spot.poi_id
+                enriched_count += 1
+                continue
+
             try:
-                if _enrich_spot(spot, city=city or itinerary.destination):
+                if _enrich_spot(spot, city=target_city):
                     enriched_count += 1
+                    if spot_key and spot.latitude is not None and spot.longitude is not None:
+                        place_coord_cache[spot_key] = {
+                            "latitude": spot.latitude,
+                            "longitude": spot.longitude,
+                            "address": spot.address,
+                            "poi_id": spot.poi_id,
+                            "image_url": spot.image_url,
+                        }
             except Exception:
                 continue
 
         if day.hotel is not None:
-            try:
-                if _enrich_hotel(day.hotel, city=city or itinerary.destination):
-                    enriched_count += 1
-            except Exception:
-                pass
+            hotel = day.hotel
+            hotel_key = _normalize_cache_text(hotel.name)
+            if hotel.latitude is not None and hotel.longitude is not None and hotel.poi_id:
+                if hotel_key:
+                    hotel_payload = {
+                        "address": hotel.address,
+                        "latitude": hotel.latitude,
+                        "longitude": hotel.longitude,
+                        "poi_id": hotel.poi_id,
+                        "image_url": hotel.image_url,
+                    }
+                    hotel_cache[hotel_key] = hotel_payload
+                    place_coord_cache[hotel_key] = hotel_payload
+            elif hotel_key and hotel_key in hotel_cache:
+                cached_hotel = hotel_cache[hotel_key]
+                hotel.address = cached_hotel.get("address") or hotel.address
+                hotel.latitude = cached_hotel.get("latitude")
+                hotel.longitude = cached_hotel.get("longitude")
+                hotel.poi_id = cached_hotel.get("poi_id") or hotel.poi_id
+                hotel.image_url = cached_hotel.get("image_url") or hotel.image_url
+                enriched_count += 1
+            else:
+                try:
+                    if _enrich_hotel(hotel, city=target_city):
+                        enriched_count += 1
+                        if hotel_key and hotel.latitude is not None and hotel.longitude is not None:
+                            hotel_payload = {
+                                "address": hotel.address,
+                                "latitude": hotel.latitude,
+                                "longitude": hotel.longitude,
+                                "poi_id": hotel.poi_id,
+                                "image_url": hotel.image_url,
+                            }
+                            hotel_cache[hotel_key] = hotel_payload
+                            place_coord_cache[hotel_key] = hotel_payload
+                except Exception:
+                    pass
 
         for transport in day.transport:
             try:
-                if _enrich_transport(transport, city=city or itinerary.destination):
+                if _enrich_transport(transport, city=target_city, coord_cache=place_coord_cache):
                     enriched_count += 1
             except Exception:
                 continue
